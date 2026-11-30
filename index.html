@@ -1,4 +1,3 @@
-```html
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -339,4 +338,51 @@ $('notesList').addEventListener('click', async e => {
   const id = card.dataset.id, n = notes.find(x => x.id === id);
   if (!n) return;
   if (b.classList.contains('del')) {
-    if (confirm('Permanently delete this e
+    if (confirm('Permanently delete this entry?')) { try { await store.deleteNote(id); } catch (x) { flash(x); } }
+  } else if (b.classList.contains('edit')) {
+    editing = id;
+    card.innerHTML = `<input class="ed-t" value="${esc(n.title)}" placeholder="Entry title"><textarea class="ed-b" style="min-height:80px">${esc(n.body)}</textarea><div class="note-actions"><button class="upd">UPDATE</button><button class="cx">CANCEL</button></div>`;
+  } else if (b.classList.contains('upd')) {
+    const title = card.querySelector('.ed-t').value.trim(), body = card.querySelector('.ed-b').value.trim();
+    editing = null;
+    try { await store.updateNote(id, { title, body, updated: Date.now() }); } catch (x) { flash(x); }
+    renderNotes();
+  } else if (b.classList.contains('cx')) { editing = null; renderNotes(); }
+});
+function renderChat() {
+  const C = $('chat');
+  if (!msgs.length) { C.innerHTML = '<div class="empty-state">NO TRANSMISSIONS YET</div>'; return; }
+  C.innerHTML = msgs.map(m => {
+    const isMe = m.by === me, tag = (ADMINS[m.by] || {}).tag || m.by, time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return `<div class="bub ${isMe ? 'me' : 'them'}"><span class="by">${esc(tag)} · ${esc(time)}</span>${esc(m.text)}</div>`;
+  }).join('');
+  C.scrollTop = C.scrollHeight;
+}
+async function sendText() {
+  const inp = $('msgIn'), text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  try { await store.sendMessage({ by: me, text, ts: Date.now() }); } catch (e) { flash(e); }
+}
+$('msgSend').onclick = sendText;
+$('msgIn').onkeydown = e => { if (e.key === 'Enter') sendText(); };
+$('resetOther').onclick = async () => {
+  const target = other();
+  if (confirm(`Reset ${ADMINS[target].tag}'s password so they can set a new one?`)) {
+    try { await store.deleteAdmin(target); flash(`${ADMINS[target].tag} PASSWORD CLEARED`); } catch (e) { flash(e); }
+  }
+};
+$('lockBtn').onclick = lock;
+document.querySelectorAll('.tabs button').forEach(btn => {
+  btn.onclick = () => {
+    tab = btn.dataset.t;
+    document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b === btn));
+    $('notesPane').classList.toggle('active', tab === 'notes');
+    $('chanPane').classList.toggle('active', tab === 'chan');
+    if (tab === 'chan') { $('dot').style.display = 'none'; if (msgs.length) lastSeenMsg = msgs[msgs.length - 1].ts; renderChat(); }
+  };
+});
+boot();
+</script>
+</body>
+</html>
