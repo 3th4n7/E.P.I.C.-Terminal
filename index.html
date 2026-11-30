@@ -171,7 +171,172 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ss = (k, v) => { try { return v === undefined ? sessionStorage.getItem(k) : v === null ? void sessionStorage.removeItem(k) : void sessionStorage.setItem(k, v); } catch (e) { return null; } };
 const SESSION = 'aero_admin_session';
-let store = null, admins = {}, pick = null, me = ss(SESSION), notes = [], msgs = [], tab = 'notes', formKey = '', editing = null, subs = [], tId, fT, lastSeenMsg = 0,
+let store = null, admins = {}, pick = null, me = ss(SESSION), notes = [], msgs = [], tab = 'notes', formKey = '', editing = null, subs = [], tId, fT, lastSeenMsg = 0, fallbackTimer = null;
+const other = () => me === 'epic' ? 'amigo' : 'epic';
+const shake = () => { const t = $('term'); t.classList.remove('shake'); void t.offsetWidth; t.classList.add('shake'); };
+async function sha(s) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+function setStatus(t) {
+  clearInterval(tId);
+  const s = $('statusLine');
+  let i = 0; s.textContent = '';
+  tId = setInterval(() => { s.textContent = t.slice(0, ++i); if (i >= t.length) clearInterval(tId); }, 22);
+}
+function flash(e) {
+  const t = $('toast');
+  t.textContent = '! ' + (typeof e === 'string' ? e : 'SYNC ERROR (' + ((e && e.code) || 'offline') + ')');
+  t.style.display = 'block';
+  clearTimeout(fT);
+  fT = setTimeout(() => t.style.display = 'none', 5000);
+}
+function createCloudStore(db) {
+  return {
+    mode: 'CLOUD',
+    onAdmins(cb, err) { return db.collection('aero_admins').onSnapshot(snap => { const map = {}; snap.forEach(doc => map[doc.id] = doc.data()); cb(map, snap.metadata.fromCache); }, err); },
+    async getAdmin(id) { const doc = await db.collection('aero_admins').doc(id).get(); return doc.exists ? doc.data() : null; },
+    async setAdmin(id, data) { await db.collection('aero_admins').doc(id).set({ ...data, appKey: APP_SECRET_KEY }); },
+    async deleteAdmin(id) { await db.collection('aero_admins').doc(id).delete(); },
+    onNotes(cb, err) { return db.collection('aero_notes').orderBy('updated', 'desc').onSnapshot(snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() }))), err); },
+    async addNote(note) { await db.collection('aero_notes').add({ ...note, appKey: APP_SECRET_KEY }); },
+    async updateNote(id, data) { await db.collection('aero_notes').doc(id).update({ ...data, appKey: APP_SECRET_KEY }); },
+    async deleteNote(id) { await db.collection('aero_notes').doc(id).delete(); },
+    onMessages(cb, err) { return db.collection('aero_messages').orderBy('ts', 'desc').limit(100).onSnapshot(snap => cb(snap.docs.map(d => d.data()).reverse()), err); },
+    async sendMessage(msg) { await db.collection('aero_messages').add({ ...msg, appKey: APP_SECRET_KEY }); }
+  };
+}
+function createLocalStore() {
+  const read = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) || def; } catch (e) { return def; } };
+  const write = (k, v) => { localStorage.setItem(k, JSON.stringify(v)); window.dispatchEvent(new Event('aero_local_sync')); };
+  const watch = (fn) => { fn(); const h = () => fn(); window.addEventListener('aero_local_sync', h); window.addEventListener('storage', h); return () => { window.removeEventListener('aero_local_sync', h); window.removeEventListener('storage', h); }; };
+  return {
+    mode: 'LOCAL DEMO',
+    onAdmins(cb) { return watch(() => cb(read('aero_l_admins', {}), false)); },
+    async getAdmin(id) { return read('aero_l_admins', {})[id] || null; },
+    async setAdmin(id, data) { const a = read('aero_l_admins', {}); a[id] = data; write('aero_l_admins', a); },
+    async deleteAdmin(id) { const a = read('aero_l_admins', {}); delete a[id]; write('aero_l_admins', a); },
+    onNotes(cb) { return watch(() => cb(read('aero_l_notes', []).sort((a, b) => b.updated - a.updated))); },
+    async addNote(note) { const n = read('aero_l_notes', []); n.unshift({ id: 'n_' + Date.now(), ...note }); write('aero_l_notes', n); },
+    async updateNote(id, data) { const n = read('aero_l_notes', []).map(x => x.id === id ? { ...x, ...data } : x); write('aero_l_notes', n); },
+    async deleteNote(id) { write('aero_l_notes', read('aero_l_notes', []).filter(x => x.id !== id)); },
+    onMessages(cb) { return watch(() => cb(read('aero_l_msgs', []).slice(-100))); },
+    async sendMessage(msg) { const m = read('aero_l_msgs', []); m.push(msg); write('aero_l_msgs', m); }
+  };
+}
+function boot() {
+  if (window.firebase && FIREBASE_CONFIG.apiKey) {
+    try {
+      if (!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
+      store = createCloudStore(firebase.firestore());
+    } catch (e) {
+      store = createLocalStore();
+    }
+  } else {
+    store = createLocalStore();
+  }
+  
+  fallbackTimer = setTimeout(() => {
+    if (Object.keys(admins).length === 0 && store.mode === 'CLOUD') {
+      store = createLocalStore();
+      startStoreListeners();
+    }
+  }, 2500);
 
-```
-            
+  startStoreListeners();
+}
+function startStoreListeners() {
+  store.onAdmins((map, fromCache) => {
+    clearTimeout(fallbackTimer);
+    admins = map;
+    const count = Object.keys(ADMINS).filter(k => admins[k]).length;
+    $('bootAdm').textContent = `CHANNEL [${store.mode}]..............[ ${count}/2 ENROLLED ]`;
+    if (me && admins[me]) { if (!subs.length) enter(); }
+    else if (me && !fromCache) { me = null; ss(SESSION, null); if (subs.length) lock(); }
+    renderAuth();
+  }, err => {
+    clearTimeout(fallbackTimer);
+    if (store.mode === 'CLOUD') {
+      store = createLocalStore();
+      startStoreListeners();
+    }
+  });
+}
+function renderAuth() {
+  const key = (pick || '-') + Object.keys(ADMINS).map(k => admins[k] ? 1 : 0).join('');
+  if (key === formKey && $('authForm').innerHTML.trim() !== '') return;
+  formKey = key;
+  $('errorMsg').textContent = '';
+  let h = '<div class="pick">' + Object.keys(ADMINS).map(k => `<button type="button" data-k="${k}" class="${pick === k ? 'on' : ''}"><b>${ADMINS[k].tag}</b><small>${ADMINS[k].full}</small><i>${admins[k] ? 'PASSWORD SET' : 'UNCLAIMED'}</i></button>`).join('') + '</div>';
+  if (pick && !admins[pick]) {
+    h += `<div class="field"><label for="pw1">Create Password for ${ADMINS[pick].tag}</label><input id="pw1" type="password" autocomplete="new-password" placeholder="Enter secret password"></div><div class="field"><label for="pw2">Confirm Password</label><input id="pw2" type="password" autocomplete="new-password" placeholder="Repeat secret password"></div><div class="note-warn">Each admin has their own separate password. If forgotten, only the other admin can reset it from inside the terminal.</div><button class="btn-primary" id="enrollBtn" type="button">SET PASSWORD &amp; ENTER</button>`;
+  } else if (pick) {
+    h += `<div class="field"><label for="pw1">Password for ${ADMINS[pick].tag}</label><input id="pw1" type="password" autocomplete="current-password" placeholder="Enter password"></div><button class="btn-primary" id="authBtn" type="button">AUTHENTICATE</button>`;
+  }
+  $('authForm').innerHTML = h;
+  setStatus(!pick ? 'SELECT OPERATOR' : admins[pick] ? 'ENTER OPERATOR PASSWORD' : 'INITIAL PASSWORD SETUP');
+  $('authForm').querySelectorAll('.pick button').forEach(b => b.onclick = () => { pick = b.dataset.k; formKey = ''; renderAuth(); });
+  const pw1 = $('pw1');
+  if (!pw1) return;
+  pw1.focus();
+  const em = $('errorMsg');
+  if ($('pw2')) {
+    $('enrollBtn').onclick = async () => {
+      const a = pw1.value.trim(), b = $('pw2').value.trim();
+      em.textContent = '';
+      if (a.length < 4) { em.textContent = 'PASSWORD MUST BE AT LEAST 4 CHARACTERS'; return shake(); }
+      if (a !== b) { em.textContent = 'PASSWORDS DO NOT MATCH'; return shake(); }
+      try {
+        if (await store.getAdmin(pick)) { em.textContent = 'ADMIN ALREADY REGISTERED'; return shake(); }
+        await store.setAdmin(pick, { hash: await sha(pick + ':' + a), at: Date.now() });
+        login(pick);
+      } catch (e) { em.textContent = 'WRITE FAILED — CHECK CONNECTION'; flash(e); }
+    };
+  } else {
+    pw1.onkeydown = e => { if (e.key === 'Enter') $('authBtn').click(); };
+    $('authBtn').onclick = async () => {
+      em.textContent = '';
+      const val = pw1.value.trim();
+      if (admins[pick] && await sha(pick + ':' + val) === admins[pick].hash) { login(pick); }
+      else { em.textContent = 'ACCESS DENIED — INVALID PASSWORD'; pw1.value = ''; shake(); }
+    };
+  }
+}
+function login(k) { me = k; ss(SESSION, k); enter(); }
+function enter() {
+  if (subs.length) return;
+  $('lockScreen').style.display = 'none';
+  $('mainScreen').style.display = 'flex';
+  $('who').textContent = 'OPERATOR: ' + ADMINS[me].tag;
+  $('resetOther').textContent = 'Reset ' + ADMINS[other()].tag + '’s password';
+  subs.push(store.onNotes(list => { notes = list; renderNotes(); }, flash));
+  subs.push(store.onMessages(list => {
+    msgs = list;
+    const latest = msgs[msgs.length - 1];
+    if (latest && latest.by !== me && latest.ts > lastSeenMsg && tab !== 'chan') { $('dot').style.display = 'inline'; }
+    if (tab === 'chan' && latest) lastSeenMsg = latest.ts;
+    renderChat();
+  }, flash));
+}
+function lock() {
+  ss(SESSION, null); me = null; subs.splice(0).forEach(u => u()); notes = []; msgs = []; editing = null;
+  $('mainScreen').style.display = 'none'; $('lockScreen').style.display = 'block'; pick = null; formKey = ''; renderAuth();
+}
+function renderNotes() {
+  if (editing !== null) return;
+  const L = $('notesList');
+  if (!notes.length) { L.innerHTML = '<div class="empty-state">NO ENTRIES ON DISK</div>'; return; }
+  L.innerHTML = notes.map(n => `<div class="note-card" data-id="${esc(n.id)}"><div class="note-head"><span class="note-title">${esc(n.title || 'Untitled entry')}</span><span class="note-time">${esc((ADMINS[n.by] || {}).tag || '?')} · ${esc(new Date(n.updated).toLocaleString())}</span></div><div class="note-body">${esc(n.body)}</div><div class="note-actions"><button class="edit">EDIT</button><button class="del">DELETE</button></div></div>`).join('');
+}
+$('saveNoteBtn').onclick = async () => {
+  const title = $('noteTitle').value.trim(), body = $('noteBody').value.trim();
+  if (!title && !body) return;
+  try { await store.addNote({ title, body, by: me, updated: Date.now() }); $('noteTitle').value = ''; $('noteBody').value = ''; } catch (e) { flash(e); }
+};
+$('notesList').addEventListener('click', async e => {
+  const b = e.target.closest('button'), card = b && b.closest('.note-card');
+  if (!card) return;
+  const id = card.dataset.id, n = notes.find(x => x.id === id);
+  if (!n) return;
+  if (b.classList.contains('del')) {
+    if (confirm('Permanently delete this e
